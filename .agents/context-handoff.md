@@ -77,7 +77,8 @@ vbook-dav/
 │   ├── configuration.md                # [SRP 2] Bảng từ điển 11 biến môi trường, flags, precedence, Docker
 │   ├── self-hosting.md                 # [SRP 3] Cẩm nang deploy Docker Compose, systemd, Tailscale, Cloudflare
 │   ├── troubleshooting.md              # [SRP 4] Chẩn đoán theo Tam Giác Lỗi Microsoft (Sự việc • Nguyên nhân • Giải pháp)
-│   └── vbook-protocol.md               # [SRP 5] Đặc tả kỹ thuật giao thức vBook, handshake HTTP, giải phẫu .tar.zst
+│   ├── vbook-protocol.md               # [SRP 5] Đặc tả kỹ thuật giao thức vBook, handshake HTTP, giải phẫu .tar.zst
+│   └── system-requirements.md          # [SRP 6] Yêu cầu phần mềm/phần cứng tối thiểu - đề xuất, kết quả benchmark
 ├── internal/
 │   ├── config/
 │   │   ├── config.go                   # Nạp .env, CLI flags, chuẩn hóa PORT, DATA_DIR, R2, Discord

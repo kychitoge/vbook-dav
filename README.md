@@ -112,6 +112,7 @@ Dự án tuân thủ nguyên tắc Single Responsibility Principle (SRP) cho to�
 | [**Hướng Dẫn Tự Triển Khai (self-hosting.md)**](docs/self-hosting.md) | Triển khai Docker, Linux systemd, Tailscale VPN, Cloudflare Tunnel và Caddy HTTPS. |
 | [**Đặc Tả Giao Thức vBook (vbook-protocol.md)**](docs/vbook-protocol.md) | Phân tích 4 dị biệt WebDAV của vBook, cấu trúc gói `.tar.zst` và duyệt kho sách. |
 | [**Xử Lý Sự Cố (troubleshooting.md)**](docs/troubleshooting.md) | Khắc phục sự cố theo mô hình Tam Giác Lỗi (Sự việc • Nguyên nhân • Giải pháp). |
+| [**Yêu Cầu Hệ Thống (system-requirements.md)**](docs/system-requirements.md) | Thông số phần mềm, phần cứng tối thiểu / đề xuất và kết quả đo kiểm thực tế. |
 
 ---
 
@@ -225,6 +226,7 @@ Every document in this repository adheres to the Single Responsibility Principle
 | [**Self-Hosting Guide (self-hosting.md)**](docs/self-hosting.md) | Docker Compose, Linux systemd, Tailscale VPN, Cloudflare Tunnel, and Caddy SSL. |
 | [**vBook Protocol Specification (vbook-protocol.md)**](docs/vbook-protocol.md) | Deep dive into the 4 WebDAV quirks, `.tar.zst` payload anatomy, and catalog browsing. |
 | [**Troubleshooting Guide (troubleshooting.md)**](docs/troubleshooting.md) | Blame-free diagnostic procedures following the Error Triad model. |
+| [**System Requirements (system-requirements.md)**](docs/system-requirements.md) | Minimum / recommended software and hardware, plus measured benchmark results. |
 
 ---
 
