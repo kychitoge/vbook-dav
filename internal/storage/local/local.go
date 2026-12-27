@@ -9,6 +9,7 @@ import (
 	"path"
 	"path/filepath"
 	"strings"
+	"sync"
 
 	"vbook-dav/internal/storage"
 )
@@ -21,7 +22,8 @@ const (
 
 // LocalStorageEngine implements StorageEngine directly on the host filesystem.
 type LocalStorageEngine struct {
-	baseDir string
+	baseDir  string
+	renameMu sync.Mutex // Serializes atomic os.Rename calls on Windows to avoid ERROR_ACCESS_DENIED under contention
 }
 
 // New creates a LocalStorageEngine instance with the specified base directory.
@@ -187,43 +189,52 @@ func (l *LocalStorageEngine) PutStream(ctx context.Context, relPath string, r io
 		return nil, fmt.Errorf("failed to create parent directory: %w", err)
 	}
 
-	// Atomic Rename pattern: stage upload in temporary file
-	tmpPath := fullPath + ".tmp"
-	dstFile, err := os.OpenFile(tmpPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, filePermissions)
+	// Atomic Rename pattern: stage upload in a unique temporary file within the target directory
+	tmpFile, err := os.CreateTemp(dir, filepath.Base(fullPath)+".*.tmp")
 	if err != nil {
-		return nil, fmt.Errorf("failed to open temporary file: %w", err)
+		return nil, fmt.Errorf("failed to create temporary file: %w", err)
 	}
+	tmpPath := tmpFile.Name()
+	// Ensure consistent file permissions on Unix (os.CreateTemp defaults to 0600)
+	_ = tmpFile.Chmod(filePermissions)
 
 	// Stream via 8192-byte buffer per vBook protocol contract
 	buf := make([]byte, streamBufferSize)
-	if _, err := io.CopyBuffer(dstFile, r, buf); err != nil {
-		dstFile.Close()
+	if _, err := io.CopyBuffer(tmpFile, r, buf); err != nil {
+		tmpFile.Close()
 		os.Remove(tmpPath)
 		return nil, fmt.Errorf("stream interrupted: %w", err)
 	}
 
 	// Flush buffer to physical storage
-	if err := dstFile.Sync(); err != nil {
-		dstFile.Close()
+	if err := tmpFile.Sync(); err != nil {
+		tmpFile.Close()
 		os.Remove(tmpPath)
 		return nil, fmt.Errorf("failed to flush data: %w", err)
 	}
 
 	// Crucial on Windows: file handle must be closed before os.Rename to avoid ERROR_SHARING_VIOLATION
-	if err := dstFile.Close(); err != nil {
+	if err := tmpFile.Close(); err != nil {
 		os.Remove(tmpPath)
 		return nil, fmt.Errorf("failed to close temporary file: %w", err)
 	}
 
-	// Atomically replace target destination
-	if err := os.Rename(tmpPath, fullPath); err != nil {
+	// Atomically replace target destination and inspect finalized metadata under renameMu
+	// to prevent Windows sharing/access contention and post-rename Stat races.
+	l.renameMu.Lock()
+	err = os.Rename(tmpPath, fullPath)
+	var fi os.FileInfo
+	var statErr error
+	if err == nil {
+		fi, statErr = os.Stat(fullPath)
+	}
+	l.renameMu.Unlock()
+	if err != nil {
 		os.Remove(tmpPath)
 		return nil, fmt.Errorf("failed to finalize file: %w", err)
 	}
-
-	fi, err := os.Stat(fullPath)
-	if err != nil {
-		return nil, fmt.Errorf("failed to inspect finalized file: %w", err)
+	if statErr != nil {
+		return nil, fmt.Errorf("failed to inspect finalized file: %w", statErr)
 	}
 
 	return l.buildFileItem(cleanRel, fi), nil
@@ -299,7 +310,10 @@ func (l *LocalStorageEngine) Move(ctx context.Context, srcPath, dstPath string) 
 		return err
 	}
 
-	return os.Rename(fullSrc, fullDst)
+	l.renameMu.Lock()
+	err = os.Rename(fullSrc, fullDst)
+	l.renameMu.Unlock()
+	return err
 }
 
 // buildFileItem converts os.FileInfo to storage.FileItem metadata.

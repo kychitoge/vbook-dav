@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log"
 	"os"
+	"path"
 	"path/filepath"
 	"strings"
 
@@ -20,6 +21,7 @@ type JobAction int
 const (
 	ActionUpload JobAction = iota
 	ActionDelete
+	ActionDeletePrefix
 )
 
 // Job represents an asynchronous replication task for Cloudflare R2.
@@ -107,7 +109,7 @@ func (s *Syncer) Enqueue(j Job) bool {
 	}
 	// Defensively normalize R2 key
 	j.R2Key = NormalizeKey(j.R2Key)
-	if isIgnoredSyncFile(filepath.Base(j.R2Key), j.R2Key) {
+	if j.R2Key == "" || isIgnoredSyncFile(path.Base(j.R2Key), j.R2Key) {
 		return false
 	}
 
@@ -160,6 +162,8 @@ func (s *Syncer) worker(ctx context.Context) {
 				err = s.upload(ctx, job)
 			case ActionDelete:
 				err = s.delete(ctx, job)
+			case ActionDeletePrefix:
+				err = s.deletePrefix(ctx, job)
 			}
 			if s.onDone != nil {
 				s.onDone(job, err)
@@ -214,13 +218,76 @@ func (s *Syncer) delete(ctx context.Context, job Job) error {
 	return nil
 }
 
-// startupScan reconciles local files against existing R2 bucket keys on startup.
+// deletePrefix removes any exact object key <dir> as well as all objects under <dir>/...
+func (s *Syncer) deletePrefix(ctx context.Context, job Job) error {
+	exactKey := strings.TrimSuffix(job.R2Key, "/")
+	if exactKey == "" {
+		return errors.New("refusing to delete root prefix from Cloudflare R2")
+	}
+	prefix := exactKey + "/"
+
+	log.Printf("[info ] Deleting prefix from Cloudflare R2: %s", prefix)
+
+	deletedCount := 0
+	failedCount := 0
+	var lastErr error
+
+	// Also issue idempotent DeleteObject for exact key <dir> (if an object exists without trailing slash)
+	if _, err := s.client.DeleteObject(ctx, &s3.DeleteObjectInput{
+		Bucket: aws.String(s.bucket),
+		Key:    aws.String(exactKey),
+	}); err != nil {
+		failedCount++
+		lastErr = err
+		log.Printf("[warn ] Could not delete %s from Cloudflare R2: %v", exactKey, err)
+	}
+
+	paginator := s3.NewListObjectsV2Paginator(s.client, &s3.ListObjectsV2Input{
+		Bucket: aws.String(s.bucket),
+		Prefix: aws.String(prefix),
+	})
+
+	for paginator.HasMorePages() {
+		page, err := paginator.NextPage(ctx)
+		if err != nil {
+			return fmt.Errorf("R2 list prefix %s: %w", prefix, err)
+		}
+		for _, obj := range page.Contents {
+			key := aws.ToString(obj.Key)
+			if key == "" {
+				continue
+			}
+			_, err := s.client.DeleteObject(ctx, &s3.DeleteObjectInput{
+				Bucket: aws.String(s.bucket),
+				Key:    aws.String(key),
+			})
+			if err != nil {
+				failedCount++
+				lastErr = err
+				log.Printf("[warn ] Could not delete %s from Cloudflare R2: %v", key, err)
+				continue
+			}
+			deletedCount++
+		}
+	}
+
+	if failedCount > 0 {
+		return fmt.Errorf("R2 delete prefix %s: %d object(s) failed (last error: %w)", prefix, failedCount, lastErr)
+	}
+
+	if deletedCount > 0 {
+		log.Printf("[info ] Deleted %d object(s) from Cloudflare R2 under prefix: %s", deletedCount, prefix)
+	}
+	return nil
+}
+
+// startupScan reconciles local files against existing R2 bucket keys and sizes on startup.
 func (s *Syncer) startupScan(ctx context.Context) {
 	if _, err := os.Stat(s.baseDir); os.IsNotExist(err) {
 		return
 	}
 
-	r2Keys := make(map[string]bool)
+	r2Sizes := make(map[string]int64)
 	paginator := s3.NewListObjectsV2Paginator(s.client, &s3.ListObjectsV2Input{
 		Bucket: aws.String(s.bucket),
 	})
@@ -234,7 +301,7 @@ func (s *Syncer) startupScan(ctx context.Context) {
 		for _, obj := range page.Contents {
 			key := aws.ToString(obj.Key)
 			if key != "" {
-				if isIgnoredSyncFile(filepath.Base(key), key) {
+				if isIgnoredSyncFile(path.Base(key), key) {
 					// Purge erroneously uploaded hidden files (e.g. .gitkeep) from R2
 					log.Printf("[info ] Removing ignored file from Cloudflare R2: %s", key)
 					_, _ = s.client.DeleteObject(ctx, &s3.DeleteObjectInput{
@@ -243,13 +310,13 @@ func (s *Syncer) startupScan(ctx context.Context) {
 					})
 					continue
 				}
-				r2Keys[key] = true
+				r2Sizes[key] = aws.ToInt64(obj.Size)
 			}
 		}
 	}
 
 	count := 0
-	err := filepath.WalkDir(s.baseDir, func(path string, d os.DirEntry, err error) error {
+	err := filepath.WalkDir(s.baseDir, func(pathStr string, d os.DirEntry, err error) error {
 		if err != nil {
 			return nil
 		}
@@ -269,19 +336,25 @@ func (s *Syncer) startupScan(ctx context.Context) {
 			return nil
 		}
 
-		rel, err := filepath.Rel(s.baseDir, path)
+		rel, err := filepath.Rel(s.baseDir, pathStr)
 		if err != nil {
 			return nil
 		}
 		r2Key := NormalizeKey(rel)
-		if isIgnoredSyncFile(filepath.Base(r2Key), r2Key) {
+		if isIgnoredSyncFile(path.Base(r2Key), r2Key) {
 			return nil
 		}
 
-		if !r2Keys[r2Key] {
+		info, err := d.Info()
+		if err != nil {
+			return nil
+		}
+
+		r2Size, exists := r2Sizes[r2Key]
+		if !exists || info.Size() != r2Size {
 			job := Job{
 				Action:    ActionUpload,
-				LocalPath: path,
+				LocalPath: pathStr,
 				R2Key:     r2Key,
 			}
 			if err := s.enqueueBlocking(ctx, job); err != nil {

@@ -1,13 +1,16 @@
 package webdav
 
 import (
+	"encoding/xml"
 	"errors"
 	"html"
 	"io"
+	"log"
 	"net/http"
 	"net/url"
 	"path"
 	"strconv"
+	"strings"
 
 	"vbook-dav/internal/storage"
 )
@@ -18,9 +21,10 @@ const (
 
 // Handler dispatches WebDAV requests compliant with RFC 4918 and vBook application quirks.
 type Handler struct {
-	storage  storage.StorageEngine
-	onPut    func(relPath string)
-	onDelete func(relPath string)
+	storage     storage.StorageEngine
+	onPut       func(relPath string)
+	onDelete    func(relPath string)
+	onDeleteDir func(relPath string)
 }
 
 // NewHandler initializes a Handler with the given StorageEngine.
@@ -34,6 +38,11 @@ func NewHandler(st storage.StorageEngine) *Handler {
 func (h *Handler) SetSyncHooks(onPut func(relPath string), onDelete func(relPath string)) {
 	h.onPut = onPut
 	h.onDelete = onDelete
+}
+
+// SetDeleteDirHook registers an optional asynchronous callback for directory deletion.
+func (h *Handler) SetDeleteDirHook(onDeleteDir func(relPath string)) {
+	h.onDeleteDir = onDeleteDir
 }
 
 // ServeHTTP routes incoming requests based on the HTTP method.
@@ -69,7 +78,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 func (h *Handler) handleOptions(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("DAV", "1, 2")
 	w.Header().Set("MS-Author-Via", "DAV")
-	w.Header().Set("Allow", "OPTIONS, GET, HEAD, PUT, DELETE, MKCOL, PROPFIND, PROPPATCH, MOVE, COPY")
+	w.Header().Set("Allow", "OPTIONS, GET, HEAD, PUT, DELETE, MKCOL, PROPFIND, PROPPATCH, MOVE")
 	w.WriteHeader(http.StatusOK)
 }
 
@@ -82,7 +91,12 @@ func (h *Handler) handleHead(w http.ResponseWriter, r *http.Request, reqPath str
 			http.Error(w, "Not Found", http.StatusNotFound)
 			return
 		}
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		if errors.Is(err, storage.ErrInvalidPath) {
+			http.Error(w, "Invalid resource path.", http.StatusBadRequest)
+			return
+		}
+		log.Printf("[fail ] HEAD %q failed: %v", reqPath, err)
+		http.Error(w, "Could not read resource metadata. Check server logs for details.", http.StatusInternalServerError)
 		return
 	}
 
@@ -133,7 +147,12 @@ func (h *Handler) handleGet(w http.ResponseWriter, r *http.Request, reqPath stri
 			_, _ = w.Write([]byte(htmlContent))
 			return
 		}
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		if errors.Is(err, storage.ErrInvalidPath) {
+			http.Error(w, "Invalid resource path.", http.StatusBadRequest)
+			return
+		}
+		log.Printf("[fail ] GET %q failed: %v", reqPath, err)
+		http.Error(w, "Could not read resource. Check server logs for details.", http.StatusInternalServerError)
 		return
 	}
 	defer rc.Close()
@@ -145,29 +164,26 @@ func (h *Handler) handleGet(w http.ResponseWriter, r *http.Request, reqPath stri
 	_, _ = io.CopyBuffer(w, rc, buf)
 }
 
-// Quirk 2: PUT automatically creates ancestor directories (Auto-MkdirAll) and streams using an 8 KB buffer.
+// Quirk 2: PUT automatically creates ancestor directories (Auto-MkdirAll) inside storage.PutStream.
 func (h *Handler) handlePut(w http.ResponseWriter, r *http.Request, reqPath string) {
 	if reqPath == "/" || reqPath == "" {
 		http.Error(w, "Cannot overwrite root collection with a file", http.StatusMethodNotAllowed)
 		return
 	}
 
-	parentDir := path.Dir(reqPath)
-	if parentDir != "/" && parentDir != "." {
-		if err := h.storage.MkdirAll(r.Context(), parentDir); err != nil {
-			http.Error(w, "Failed to create parent directory: "+err.Error(), http.StatusInternalServerError)
-			return
-		}
-	}
-
 	item, err := h.storage.PutStream(r.Context(), reqPath, r.Body)
 	if err != nil {
-		http.Error(w, "Upload failed: "+err.Error(), http.StatusInternalServerError)
+		if errors.Is(err, storage.ErrInvalidPath) {
+			http.Error(w, "Invalid destination path.", http.StatusBadRequest)
+			return
+		}
+		log.Printf("[fail ] PUT %q failed: %v", reqPath, err)
+		http.Error(w, "Upload failed. Check server storage permissions and available disk space.", http.StatusInternalServerError)
 		return
 	}
 
 	if h.onPut != nil {
-		go h.onPut(reqPath)
+		h.onPut(reqPath)
 	}
 
 	w.Header().Set("ETag", item.ETag)
@@ -188,10 +204,19 @@ func (h *Handler) handleMkcol(w http.ResponseWriter, r *http.Request, reqPath st
 		http.Error(w, "Resource exists and is not a collection", http.StatusMethodNotAllowed)
 		return
 	}
+	if errors.Is(err, storage.ErrInvalidPath) {
+		http.Error(w, "Invalid collection path.", http.StatusBadRequest)
+		return
+	}
 
 	// Collection does not exist; create it including parent directories if needed.
 	if err := h.storage.MkdirAll(r.Context(), reqPath); err != nil {
-		http.Error(w, "Failed to create collection: "+err.Error(), http.StatusInternalServerError)
+		if errors.Is(err, storage.ErrInvalidPath) {
+			http.Error(w, "Invalid collection path.", http.StatusBadRequest)
+			return
+		}
+		log.Printf("[fail ] MKCOL %q failed: %v", reqPath, err)
+		http.Error(w, "Could not create collection. Check server storage permissions.", http.StatusInternalServerError)
 		return
 	}
 
@@ -211,7 +236,12 @@ func (h *Handler) handlePropfind(w http.ResponseWriter, r *http.Request, reqPath
 			http.Error(w, "Not Found", http.StatusNotFound)
 			return
 		}
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		if errors.Is(err, storage.ErrInvalidPath) {
+			http.Error(w, "Invalid resource path.", http.StatusBadRequest)
+			return
+		}
+		log.Printf("[fail ] PROPFIND stat %q failed: %v", reqPath, err)
+		http.Error(w, "Could not read resource metadata. Check server logs for details.", http.StatusInternalServerError)
 		return
 	}
 
@@ -220,16 +250,20 @@ func (h *Handler) handlePropfind(w http.ResponseWriter, r *http.Request, reqPath
 
 	if statItem.IsDir && depth != "0" {
 		children, err := h.storage.List(r.Context(), reqPath)
-		if err == nil {
-			for _, child := range children {
-				ms.AddFileItem(child)
-			}
+		if err != nil {
+			log.Printf("[fail ] PROPFIND list %q failed: %v", reqPath, err)
+			http.Error(w, "Could not list directory contents. Check server logs for details.", http.StatusInternalServerError)
+			return
+		}
+		for _, child := range children {
+			ms.AddFileItem(child)
 		}
 	}
 
 	xmlBytes, err := ms.RenderXML()
 	if err != nil {
-		http.Error(w, "Failed to render XML: "+err.Error(), http.StatusInternalServerError)
+		log.Printf("[fail ] PROPFIND render XML %q failed: %v", reqPath, err)
+		http.Error(w, "Could not generate directory response. Check server logs for details.", http.StatusInternalServerError)
 		return
 	}
 
@@ -245,18 +279,38 @@ func (h *Handler) handleDelete(w http.ResponseWriter, r *http.Request, reqPath s
 		return
 	}
 
-	err := h.storage.Delete(r.Context(), reqPath)
+	item, err := h.storage.Stat(r.Context(), reqPath)
 	if err != nil {
 		if errors.Is(err, storage.ErrNotFound) {
 			http.Error(w, "Not Found", http.StatusNotFound)
 			return
 		}
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		if errors.Is(err, storage.ErrInvalidPath) {
+			http.Error(w, "Invalid resource path.", http.StatusBadRequest)
+			return
+		}
+		log.Printf("[fail ] DELETE stat %q failed: %v", reqPath, err)
+		http.Error(w, "Could not inspect resource before deletion. Check server logs for details.", http.StatusInternalServerError)
 		return
 	}
 
-	if h.onDelete != nil {
-		go h.onDelete(reqPath)
+	err = h.storage.Delete(r.Context(), reqPath)
+	if err != nil {
+		if errors.Is(err, storage.ErrNotFound) {
+			http.Error(w, "Not Found", http.StatusNotFound)
+			return
+		}
+		log.Printf("[fail ] DELETE %q failed: %v", reqPath, err)
+		http.Error(w, "Could not delete resource. Check server logs for details.", http.StatusInternalServerError)
+		return
+	}
+
+	if item.IsDir {
+		if h.onDeleteDir != nil {
+			h.onDeleteDir(reqPath)
+		}
+	} else if h.onDelete != nil {
+		h.onDelete(reqPath)
 	}
 
 	w.WriteHeader(http.StatusNoContent)
@@ -283,13 +337,50 @@ func (h *Handler) handleMove(w http.ResponseWriter, r *http.Request, reqPath str
 		return
 	}
 
+	if reqPath == targetPath {
+		http.Error(w, "Source and destination paths cannot be identical.", http.StatusForbidden)
+		return
+	}
+
+	srcItem, err := h.storage.Stat(r.Context(), reqPath)
+	if err != nil {
+		if errors.Is(err, storage.ErrNotFound) {
+			http.Error(w, "Source not found", http.StatusNotFound)
+			return
+		}
+		if errors.Is(err, storage.ErrInvalidPath) {
+			http.Error(w, "Invalid source path.", http.StatusBadRequest)
+			return
+		}
+		log.Printf("[fail ] MOVE stat %q failed: %v", reqPath, err)
+		http.Error(w, "Could not inspect source resource. Check server logs for details.", http.StatusInternalServerError)
+		return
+	}
+
 	if err := h.storage.Move(r.Context(), reqPath, targetPath); err != nil {
 		if errors.Is(err, storage.ErrNotFound) {
 			http.Error(w, "Source not found", http.StatusNotFound)
 			return
 		}
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		if errors.Is(err, storage.ErrInvalidPath) {
+			http.Error(w, "Invalid destination path.", http.StatusBadRequest)
+			return
+		}
+		log.Printf("[fail ] MOVE %q -> %q failed: %v", reqPath, targetPath, err)
+		http.Error(w, "Could not move resource. Check server logs for details.", http.StatusInternalServerError)
 		return
+	}
+
+	// Invoke non-blocking hooks synchronously in causal FIFO order (delete old -> upload new)
+	if !srcItem.IsDir {
+		if h.onDelete != nil {
+			h.onDelete(reqPath)
+		}
+		if h.onPut != nil {
+			h.onPut(targetPath)
+		}
+	} else {
+		log.Printf("[warn ] Moved directory %q -> %q; recursive R2 sync for moved directories is not enabled.", reqPath, targetPath)
 	}
 
 	w.WriteHeader(http.StatusCreated)
@@ -297,9 +388,16 @@ func (h *Handler) handleMove(w http.ResponseWriter, r *http.Request, reqPath str
 
 // PROPPATCH returns 207 Multi-Status stub for client compatibility.
 func (h *Handler) handleProppatch(w http.ResponseWriter, r *http.Request, reqPath string) {
+	var escapedHref strings.Builder
+	if err := xml.EscapeText(&escapedHref, []byte(reqPath)); err != nil {
+		log.Printf("[fail ] PROPPATCH escape href %q failed: %v", reqPath, err)
+		http.Error(w, "Could not generate response.", http.StatusInternalServerError)
+		return
+	}
+
 	w.Header().Set("Content-Type", "application/xml; charset=utf-8")
 	w.WriteHeader(207)
-	resp := `<?xml version="1.0" encoding="utf-8"?><d:multistatus xmlns:d="DAV:"><d:response><d:href>` + reqPath + `</d:href><d:propstat><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>`
+	resp := `<?xml version="1.0" encoding="utf-8"?><d:multistatus xmlns:d="DAV:"><d:response><d:href>` + escapedHref.String() + `</d:href><d:propstat><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>`
 	_, _ = w.Write([]byte(resp))
 }
 

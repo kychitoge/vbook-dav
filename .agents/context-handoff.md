@@ -38,10 +38,10 @@ Bất kỳ thay đổi mã nguồn nào trong tương lai **bắt buộc phải 
    - Quản trị tài khoản duy nhất qua biến môi trường (`DAV_USER`, `DAV_PASS`). So khớp mật khẩu bằng `subtle.ConstantTimeCompare` để chống tấn công Timing Attack.
    - Không có cơ sở dữ liệu đồng nghĩa với: không lỗi khóa file (database locked), không lỗi migration, không gánh nặng bảo trì.
 3. **Quy trình ghi tệp nguyên tử (Atomic Write Pipeline):**
-   - Dữ liệu tải lên được truyền qua buffer chuẩn 8192 bytes vào tệp tạm `<target>.<uuid>.tmp`.
+   - Dữ liệu tải lên được truyền qua buffer chuẩn 8192 bytes vào tệp tạm duy nhất `<filename>.*.tmp` (qua `os.CreateTemp`, thư viện chuẩn Go).
    - Gọi `file.Sync()` ép hệ điều hành ghi xuống đĩa vật lý.
    - Đóng file handle trước khi đổi tên (Bắt buộc trên Windows để tránh lỗi `ERROR_SHARING_VIOLATION`).
-   - Gọi `os.Rename()` thay thế tệp đích tức thời và nguyên tử. Không bao giờ để xảy ra tình trạng tệp sao lưu bị ghi dở hoặc hỏng hóc.
+   - Gọi `os.Rename()` thay thế tệp đích tức thời và nguyên tử (được tuần tự hóa nhẹ qua `renameMu` để tránh lỗi `Access is denied` trên Windows khi nhiều `PUT` đồng thời cùng path). Không bao giờ để xảy ra tình trạng tệp sao lưu bị ghi dở hoặc hỏng hóc.
    - Khi khởi động, cơ chế `CleanupTempFiles()` tự động dọn sạch các file `.tmp` cũ từ phiên bị gián đoạn.
 4. **Bảo vệ biên lưu trữ & Thư mục gốc:**
    - Chống Path Traversal: Chuẩn hóa bằng `path.Clean` và kiểm tra `filepath.Rel` với `baseDir`.

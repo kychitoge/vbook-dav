@@ -322,12 +322,13 @@ func TestAdversarial_InterruptedUpload_FailureModes(t *testing.T) {
 				t.Errorf("Target file %s should NOT exist, got statErr: %v", tc.path, statErr)
 			}
 
-			// Physical .tmp file must NOT exist
-			cleanRel := filepath.FromSlash(strings.TrimPrefix(tc.path, "/"))
-			tmpFilePath := filepath.Join(tempDir, cleanRel+".tmp")
-			if _, osErr := os.Stat(tmpFilePath); !os.IsNotExist(osErr) {
-				t.Errorf("Temporary file %s was NOT cleaned up after error: %v", tmpFilePath, osErr)
-			}
+			// No physical *.tmp staging file may remain anywhere under tempDir
+			_ = filepath.WalkDir(tempDir, func(p string, d os.DirEntry, walkErr error) error {
+				if walkErr == nil && d != nil && !d.IsDir() && strings.HasSuffix(d.Name(), ".tmp") {
+					t.Errorf("Temporary file %s was NOT cleaned up after stream error", p)
+				}
+				return nil
+			})
 		})
 	}
 }

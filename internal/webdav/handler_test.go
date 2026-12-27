@@ -2,14 +2,20 @@ package webdav
 
 import (
 	"bytes"
+	"context"
 	"encoding/base64"
+	"encoding/xml"
+	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
+	"vbook-dav/internal/storage"
 	"vbook-dav/internal/storage/local"
 )
 
@@ -387,5 +393,266 @@ func TestRootCollectionProtection(t *testing.T) {
 
 	if recMove.Code != http.StatusForbidden {
 		t.Errorf("MOVE / expected 403 Forbidden, got: %d", recMove.Code)
+	}
+}
+
+func TestOptions_AllowExcludesCopy(t *testing.T) {
+	app, tempDir := setupTestServer(t)
+	defer os.RemoveAll(tempDir)
+
+	req := httptest.NewRequest(http.MethodOptions, "/", nil)
+	rec := httptest.NewRecorder()
+	app.ServeHTTP(rec, req)
+
+	const expectedAllow = "OPTIONS, GET, HEAD, PUT, DELETE, MKCOL, PROPFIND, PROPPATCH, MOVE"
+	allow := rec.Header().Get("Allow")
+	if allow != expectedAllow {
+		t.Errorf("OPTIONS Allow header mismatch:\n got: %q\nwant: %q", allow, expectedAllow)
+	}
+
+	// Verify 405 Method Not Allowed advertises the exact same Allow header
+	authHeader := "Basic " + base64.StdEncoding.EncodeToString([]byte("testuser:testpass"))
+	copyReq := httptest.NewRequest("COPY", "/a", nil)
+	copyReq.Header.Set("Authorization", authHeader)
+	copyRec := httptest.NewRecorder()
+	app.ServeHTTP(copyRec, copyReq)
+	if copyRec.Code != http.StatusMethodNotAllowed {
+		t.Errorf("COPY expected 405 Method Not Allowed, got %d", copyRec.Code)
+	}
+	if copyRec.Header().Get("Allow") != expectedAllow {
+		t.Errorf("405 Allow header mismatch:\n got: %q\nwant: %q", copyRec.Header().Get("Allow"), expectedAllow)
+	}
+}
+
+func TestProppatch_EscapesXMLHref(t *testing.T) {
+	app, tempDir := setupTestServer(t)
+	defer os.RemoveAll(tempDir)
+
+	authHeader := "Basic " + base64.StdEncoding.EncodeToString([]byte("testuser:testpass"))
+	req := httptest.NewRequest("PROPPATCH", "/books/a&b%3C1%3E.txt", nil)
+	req.Header.Set("Authorization", authHeader)
+	rec := httptest.NewRecorder()
+
+	app.ServeHTTP(rec, req)
+
+	if rec.Code != 207 {
+		t.Fatalf("PROPPATCH expected 207 Multi-Status, got: %d", rec.Code)
+	}
+
+	var parsed struct {
+		Response struct {
+			Href string `xml:"href"`
+		} `xml:"response"`
+	}
+	if err := xml.Unmarshal(rec.Body.Bytes(), &parsed); err != nil {
+		t.Fatalf("PROPPATCH returned invalid XML: %v\nBody: %s", err, rec.Body.String())
+	}
+	if parsed.Response.Href != "/books/a&b<1>.txt" {
+		t.Errorf("expected unescaped href /books/a&b<1>.txt, got %q", parsed.Response.Href)
+	}
+}
+
+func TestMoveAndDelete_SyncHooks(t *testing.T) {
+	tempDir, err := os.MkdirTemp("", "vbook_hooks_test_*")
+	if err != nil {
+		t.Fatalf("MkdirTemp failed: %v", err)
+	}
+	defer os.RemoveAll(tempDir)
+
+	st, err := local.New(tempDir)
+	if err != nil {
+		t.Fatalf("local.New failed: %v", err)
+	}
+
+	handler := NewHandler(st)
+
+	var mu sync.Mutex
+	var events []string
+
+	handler.SetSyncHooks(
+		func(relPath string) {
+			mu.Lock()
+			events = append(events, "PUT:"+relPath)
+			mu.Unlock()
+		},
+		func(relPath string) {
+			mu.Lock()
+			events = append(events, "DEL:"+relPath)
+			mu.Unlock()
+		},
+	)
+	handler.SetDeleteDirHook(func(relPath string) {
+		mu.Lock()
+		events = append(events, "DELDIR:"+relPath)
+		mu.Unlock()
+	})
+
+	app := NewAuthMiddleware("u", "p", false).Wrap(handler)
+	auth := "Basic " + base64.StdEncoding.EncodeToString([]byte("u:p"))
+
+	// 1. PUT file -> PUT:/vbook_backup/old.tar.zst
+	putReq := httptest.NewRequest(http.MethodPut, "/vbook_backup/old.tar.zst", strings.NewReader("data"))
+	putReq.Header.Set("Authorization", auth)
+	putRec := httptest.NewRecorder()
+	app.ServeHTTP(putRec, putReq)
+	if putRec.Code != http.StatusCreated {
+		t.Fatalf("PUT failed: %d", putRec.Code)
+	}
+
+	// 2. MOVE file -> deterministic causal order DEL:/vbook_backup/old.tar.zst then PUT:/vbook_backup/new.tar.zst
+	moveReq := httptest.NewRequest("MOVE", "/vbook_backup/old.tar.zst", nil)
+	moveReq.Header.Set("Authorization", auth)
+	moveReq.Header.Set("Destination", "/vbook_backup/new.tar.zst")
+	moveRec := httptest.NewRecorder()
+	app.ServeHTTP(moveRec, moveReq)
+	if moveRec.Code != http.StatusCreated {
+		t.Fatalf("MOVE file failed: %d", moveRec.Code)
+	}
+
+	// 3. Self-MOVE (src == dst) -> 403 Forbidden and ZERO hooks fired
+	selfMoveReq := httptest.NewRequest("MOVE", "/vbook_backup/new.tar.zst", nil)
+	selfMoveReq.Header.Set("Authorization", auth)
+	selfMoveReq.Header.Set("Destination", "/vbook_backup/new.tar.zst")
+	selfMoveRec := httptest.NewRecorder()
+	app.ServeHTTP(selfMoveRec, selfMoveReq)
+	if selfMoveRec.Code != http.StatusForbidden {
+		t.Fatalf("self-MOVE expected 403 Forbidden, got %d", selfMoveRec.Code)
+	}
+
+	// 4. MOVE missing file -> 404 and ZERO hooks fired
+	moveMissing := httptest.NewRequest("MOVE", "/vbook_backup/missing.tar.zst", nil)
+	moveMissing.Header.Set("Authorization", auth)
+	moveMissing.Header.Set("Destination", "/vbook_backup/other.tar.zst")
+	moveMissingRec := httptest.NewRecorder()
+	app.ServeHTTP(moveMissingRec, moveMissing)
+	if moveMissingRec.Code != http.StatusNotFound {
+		t.Fatalf("MOVE missing expected 404, got %d", moveMissingRec.Code)
+	}
+
+	// 5. MKCOL + MOVE directory -> 201 Created locally and ZERO R2 sync hooks fired (AC-04 boundary)
+	mkcolReq := httptest.NewRequest("MKCOL", "/dirA", nil)
+	mkcolReq.Header.Set("Authorization", auth)
+	app.ServeHTTP(httptest.NewRecorder(), mkcolReq)
+
+	moveDirReq := httptest.NewRequest("MOVE", "/dirA", nil)
+	moveDirReq.Header.Set("Authorization", auth)
+	moveDirReq.Header.Set("Destination", "/dirB")
+	moveDirRec := httptest.NewRecorder()
+	app.ServeHTTP(moveDirRec, moveDirReq)
+	if moveDirRec.Code != http.StatusCreated {
+		t.Fatalf("MOVE directory expected 201 Created, got %d", moveDirRec.Code)
+	}
+
+	// 6. DELETE single file -> fires DEL (not DELDIR) even when both hooks are registered
+	delFileReq := httptest.NewRequest(http.MethodDelete, "/vbook_backup/new.tar.zst", nil)
+	delFileReq.Header.Set("Authorization", auth)
+	delFileRec := httptest.NewRecorder()
+	app.ServeHTTP(delFileRec, delFileReq)
+	if delFileRec.Code != http.StatusNoContent {
+		t.Fatalf("DELETE file failed: %d", delFileRec.Code)
+	}
+
+	// 7. DELETE directory -> fires DELDIR (not DEL)
+	delDirReq := httptest.NewRequest(http.MethodDelete, "/vbook_backup", nil)
+	delDirReq.Header.Set("Authorization", auth)
+	delDirRec := httptest.NewRecorder()
+	app.ServeHTTP(delDirRec, delDirReq)
+	if delDirRec.Code != http.StatusNoContent {
+		t.Fatalf("DELETE dir failed: %d", delDirRec.Code)
+	}
+
+	expectedEvents := []string{
+		"PUT:/vbook_backup/old.tar.zst",
+		"DEL:/vbook_backup/old.tar.zst",
+		"PUT:/vbook_backup/new.tar.zst",
+		"DEL:/vbook_backup/new.tar.zst",
+		"DELDIR:/vbook_backup",
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(events) != len(expectedEvents) {
+		t.Fatalf("hook events mismatch:\n got: %v\nwant: %v", events, expectedEvents)
+	}
+	for i, exp := range expectedEvents {
+		if events[i] != exp {
+			t.Errorf("events[%d] = %q; want %q", i, events[i], exp)
+		}
+	}
+}
+
+type failingListStorage struct{}
+
+func (failingListStorage) Stat(context.Context, string) (*storage.FileItem, error) {
+	return &storage.FileItem{Path: "/", Name: "root", IsDir: true, ModTime: time.Now()}, nil
+}
+func (failingListStorage) List(context.Context, string) ([]storage.FileItem, error) {
+	return nil, errors.New("secret-internal-io-failure")
+}
+func (failingListStorage) GetStream(context.Context, string) (io.ReadCloser, *storage.FileItem, error) {
+	return nil, nil, errors.New("secret-get-failure")
+}
+func (failingListStorage) PutStream(context.Context, string, io.Reader) (*storage.FileItem, error) {
+	return nil, errors.New("secret-put-failure")
+}
+func (failingListStorage) MkdirAll(context.Context, string) error {
+	return errors.New("secret-mkdir-failure")
+}
+func (failingListStorage) Delete(context.Context, string) error {
+	return errors.New("secret-delete-failure")
+}
+func (failingListStorage) Move(context.Context, string, string) error {
+	return errors.New("secret-move-failure")
+}
+
+func TestPropfind_ListErrorReturns500WithoutLeakingInternalError(t *testing.T) {
+	app := NewAuthMiddleware("u", "p", false).Wrap(NewHandler(failingListStorage{}))
+	auth := "Basic " + base64.StdEncoding.EncodeToString([]byte("u:p"))
+
+	cases := []struct {
+		method string
+		target string
+		dest   string
+		secret string
+	}{
+		{"PROPFIND", "/", "", "secret-internal-io-failure"},
+		{http.MethodGet, "/file.zst", "", "secret-get-failure"},
+		{http.MethodPut, "/file.zst", "", "secret-put-failure"},
+		{http.MethodDelete, "/file.zst", "", "secret-delete-failure"},
+		{"MOVE", "/file.zst", "/file2.zst", "secret-move-failure"},
+	}
+
+	for _, tc := range cases {
+		req := httptest.NewRequest(tc.method, tc.target, strings.NewReader("x"))
+		req.Header.Set("Authorization", auth)
+		if tc.method == "PROPFIND" {
+			req.Header.Set("Depth", "1")
+		}
+		if tc.dest != "" {
+			req.Header.Set("Destination", tc.dest)
+		}
+		rec := httptest.NewRecorder()
+		app.ServeHTTP(rec, req)
+
+		if rec.Code != http.StatusInternalServerError {
+			t.Errorf("%s %s expected 500 Internal Server Error, got %d", tc.method, tc.target, rec.Code)
+		}
+		if strings.Contains(rec.Body.String(), tc.secret) {
+			t.Errorf("%s %s leaked internal error text %q in body: %s", tc.method, tc.target, tc.secret, rec.Body.String())
+		}
+	}
+}
+
+func TestInvalidPath_Returns400BadRequest(t *testing.T) {
+	app, tempDir := setupTestServer(t)
+	defer os.RemoveAll(tempDir)
+
+	authHeader := "Basic " + base64.StdEncoding.EncodeToString([]byte("testuser:testpass"))
+	req := httptest.NewRequest(http.MethodPut, "/CON", strings.NewReader("invalid"))
+	req.Header.Set("Authorization", authHeader)
+	rec := httptest.NewRecorder()
+
+	app.ServeHTTP(rec, req)
+	if rec.Code != http.StatusBadRequest {
+		t.Errorf("PUT /CON expected 400 Bad Request, got %d", rec.Code)
 	}
 }

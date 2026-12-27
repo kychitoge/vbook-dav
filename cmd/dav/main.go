@@ -85,18 +85,22 @@ func main() {
 	if syncer != nil {
 		syncer.OnDone(func(job r2sync.Job, err error) {
 			if err != nil {
-				go notifier.Send(notify.Message{
+				notifier.Send(notify.Message{
 					Title:   "R2 Sync Failed",
 					Body:    fmt.Sprintf("Key: %s\nError: %v", job.R2Key, err),
 					IsError: true,
 				})
-			} else {
-				go notifier.Send(notify.Message{
-					Title:   "Backup Synced to R2",
-					Body:    fmt.Sprintf("Key: %s", job.R2Key),
-					IsError: false,
-				})
+				return
 			}
+			title := "Backup Synced to R2"
+			if job.Action == r2sync.ActionDelete || job.Action == r2sync.ActionDeletePrefix {
+				title = "Backup Deleted from R2"
+			}
+			notifier.Send(notify.Message{
+				Title:   title,
+				Body:    fmt.Sprintf("Key: %s", job.R2Key),
+				IsError: false,
+			})
 		})
 
 		handler.SetSyncHooks(
@@ -117,6 +121,14 @@ func main() {
 				})
 			},
 		)
+
+		handler.SetDeleteDirHook(func(relPath string) {
+			cleanRel := r2sync.NormalizeKey(relPath)
+			syncer.Enqueue(r2sync.Job{
+				Action: r2sync.ActionDeletePrefix,
+				R2Key:  cleanRel,
+			})
+		})
 
 		syncer.Start(syncerCtx)
 	}
@@ -230,17 +242,10 @@ func isRunningInContainer() bool {
 	return false
 }
 
-func useColor() bool {
-	if os.Getenv("NO_COLOR") != "" || os.Getenv("TERM") == "dumb" {
-		return false
-	}
-	return true
-}
-
 func printBanner(cfg *config.Config, addrs []LANAddress, replicationEnabled bool) {
 	port := strings.TrimPrefix(cfg.Port, ":")
 
-	color := useColor()
+	color := webdav.UseColor()
 	cReset := ""
 	cBold := ""
 	cCyan := ""

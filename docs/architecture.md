@@ -63,7 +63,7 @@ flowchart TD
 ```
 [Luồng nhị phân tải lên]
           ↓
-1. Staging: Ghi vào tệp tạm `<target-path>.<uuid>.tmp`
+1. Staging: Ghi vào tệp tạm duy nhất `<filename>.*.tmp` (qua `os.CreateTemp`)
           ↓
 2. Flushing: Gọi file.Sync() ép hệ điều hành ghi xuống đĩa vật lý
           ↓
@@ -81,7 +81,7 @@ flowchart TD
 Khi người dùng cấu hình các biến `R2_*`:
 - **Hàng đợi đệm (Buffered Queue)**: Các tác vụ upload/delete được đẩy vào một Go channel có đệm (`cap=64`). Thao tác đẩy này không phong tỏa (non-blocking) luồng WebDAV chính.
 - **Worker chuyên trách**: Một goroutine độc lập tuần tự lấy từng tác vụ ra xử lý và truyền tải lên Cloudflare R2 thông qua API tương thích S3.
-- **Đối soát khi khởi động (Startup Reconciliation)**: Khi máy chủ khởi động, một goroutine chạy ngầm sẽ quét toàn bộ thư mục dữ liệu cục bộ và đối soát với danh sách khóa trên bucket R2. Những tệp nào có ở cục bộ nhưng chưa có trên R2 sẽ được tự động xếp vào hàng đợi đồng bộ.
+- **Đối soát khi khởi động (Startup Reconciliation)**: Khi máy chủ khởi động, một goroutine chạy ngầm sẽ quét toàn bộ thư mục dữ liệu cục bộ và đối soát danh sách khóa kèm kích thước tệp trên bucket R2. Những tệp chưa có trên R2 hoặc có kích thước khác bản trên R2 (`localSize != r2Size`) sẽ được tự động xếp vào hàng đợi đồng bộ.
 - **Dung sai lỗi**: Nếu hàng đợi bị đầy, tác vụ sẽ bị loại bỏ an toàn kèm log cảnh báo mà không làm gián đoạn việc ghi đĩa cục bộ của người dùng.
 
 ---
@@ -154,7 +154,7 @@ To ensure backup archives are never corrupted by unexpected power loss or droppe
 ```
 [Incoming Payload Stream]
           ↓
-1. Staging: Stream to temporary file `<target-path>.<uuid>.tmp`
+1. Staging: Stream to unique temporary file `<filename>.*.tmp` (via `os.CreateTemp`)
           ↓
 2. Flushing: Invoke file.Sync() to commit OS page cache to physical disk
           ↓
@@ -172,7 +172,7 @@ To ensure backup archives are never corrupted by unexpected power loss or droppe
 When configured with `R2_*` variables:
 - **Buffered Worker Queue**: Upload and deletion jobs enter a buffered Go channel (`cap=64`). Enqueuing is non-blocking to preserve WebDAV request throughput.
 - **Dedicated Worker Goroutine**: A background worker sequentially processes queue items and replicates them to Cloudflare R2 using standard S3 API calls.
-- **Startup Reconciliation**: A startup routine scans local storage and reconciles against remote R2 bucket keys, automatically scheduling any missing files for upload.
+- **Startup Reconciliation**: A startup routine scans local storage and reconciles keys and file sizes against remote R2 bucket metadata, automatically scheduling any missing or size-mismatched (`localSize != r2Size`) files for upload.
 - **Graceful Fallback**: If the queue fills under heavy load, excess jobs are dropped safely with warning logs, without disrupting client writes.
 
 ---

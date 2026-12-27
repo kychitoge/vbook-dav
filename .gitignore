@@ -29,5 +29,6 @@ cover.html
 Thumbs.db
 ehthumbs.db
 
-# Internal agent logs
+# Internal agent logs & working specs
 .agents/teamwork/
+specs/

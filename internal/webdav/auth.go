@@ -24,7 +24,8 @@ const (
 	ansiGray    = "\033[90m"
 )
 
-func useColor() bool {
+// UseColor reports whether ANSI color output should be enabled for terminal logs.
+func UseColor() bool {
 	if os.Getenv("NO_COLOR") != "" || os.Getenv("TERM") == "dumb" {
 		return false
 	}
@@ -133,7 +134,7 @@ func (a *AuthMiddleware) Wrap(next http.Handler) http.Handler {
 			if r.ContentLength > 0 {
 				sizeHint = fmt.Sprintf(" (~%s)", formatSize(r.ContentLength))
 			}
-			if useColor() {
+			if UseColor() {
 				log.Printf("%s[info ]%s Receiving %s%s from %s...",
 					ansiCyan, ansiReset, r.URL.Path, sizeHint, clientIP)
 			} else {
@@ -186,7 +187,7 @@ func (a *AuthMiddleware) logRequest(r *http.Request, statusCode int, start time.
 		tag = "fail "
 	}
 
-	if useColor() {
+	if UseColor() {
 		tagColor := ansiGreen
 		switch tag {
 		case "auth ":

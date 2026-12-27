@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 
 	"vbook-dav/internal/storage"
@@ -163,10 +164,16 @@ func TestLocalStorage_PutStream_Interrupted(t *testing.T) {
 		t.Errorf("expected ErrNotFound for target file, got %v", err)
 	}
 
-	// Verify temporary file was cleaned up
-	tmpDiskPath := filepath.Join(tempDir, "vBook", "interrupted.tar.zst.tmp")
-	if _, err := os.Stat(tmpDiskPath); !os.IsNotExist(err) {
-		t.Errorf("expected temporary file %s to be removed, but it exists", tmpDiskPath)
+	// Verify no temporary *.tmp files remain anywhere in the target directory
+	vbookDir := filepath.Join(tempDir, "vBook")
+	entries, err := os.ReadDir(vbookDir)
+	if err != nil {
+		t.Fatalf("expected parent dir %s to exist, ReadDir failed: %v", vbookDir, err)
+	}
+	for _, entry := range entries {
+		if filepath.Ext(entry.Name()) == ".tmp" {
+			t.Errorf("expected temporary file %s to be removed after stream error, but it still exists", entry.Name())
+		}
 	}
 }
 
@@ -256,5 +263,71 @@ func TestLocalStorage_PutStream_AtomicOverwrite(t *testing.T) {
 
 	if !bytes.Equal(readData, data2) {
 		t.Errorf("content mismatch after overwrite")
+	}
+}
+
+func TestLocalStorage_ConcurrentPutSamePath(t *testing.T) {
+	tempDir, err := os.MkdirTemp("", "vbook_dav_concurrent_put_*")
+	if err != nil {
+		t.Fatalf("MkdirTemp failed: %v", err)
+	}
+	defer os.RemoveAll(tempDir)
+
+	engine, err := New(tempDir)
+	if err != nil {
+		t.Fatalf("New failed: %v", err)
+	}
+
+	ctx := context.Background()
+	relPath := "/vbook_backup/concurrent.tar.zst"
+
+	payloadA := bytes.Repeat([]byte("A"), 32*1024)
+	payloadB := bytes.Repeat([]byte("B"), 32*1024)
+
+	var wg sync.WaitGroup
+	errCh := make(chan error, 8)
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		data := payloadA
+		if i%2 == 1 {
+			data = payloadB
+		}
+		go func(payload []byte) {
+			defer wg.Done()
+			if _, err := engine.PutStream(ctx, relPath, bytes.NewReader(payload)); err != nil {
+				errCh <- err
+			}
+		}(data)
+	}
+	wg.Wait()
+	close(errCh)
+
+	for err := range errCh {
+		t.Fatalf("concurrent PutStream failed: %v", err)
+	}
+
+	// Verify final file matches one complete payload without corruption
+	rc, _, err := engine.GetStream(ctx, relPath)
+	if err != nil {
+		t.Fatalf("GetStream failed: %v", err)
+	}
+	finalData, err := io.ReadAll(rc)
+	rc.Close()
+	if err != nil {
+		t.Fatalf("ReadAll failed: %v", err)
+	}
+	if !bytes.Equal(finalData, payloadA) && !bytes.Equal(finalData, payloadB) {
+		t.Fatalf("final file content is corrupted (len=%d)", len(finalData))
+	}
+
+	// Verify no orphaned .tmp files remain
+	entries, err := os.ReadDir(filepath.Join(tempDir, "vbook_backup"))
+	if err != nil {
+		t.Fatalf("ReadDir failed: %v", err)
+	}
+	for _, entry := range entries {
+		if filepath.Ext(entry.Name()) == ".tmp" {
+			t.Errorf("unexpected leftover temp file: %s", entry.Name())
+		}
 	}
 }
